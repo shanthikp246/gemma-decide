@@ -15,6 +15,24 @@ A state and typed questions go in. One forward pass returns a probability for ev
 Training made the model much better at the tasks it practised, but not at new ones. Use it as a base for your own fixed tasks, not as
 a general decision model.
 
+## Training that starts from how the stock model answers
+
+`gemma_decide/aligned.py` trains three models. Each starts from its stock version's own way of answering and adds to it:
+
+| Model | How stock answers | What training adds |
+|---|---|---|
+| EmbeddingGemma 2 (270M) | Compares the meaning of the state with each option | A score at new option tokens, behind a gate that starts at 0, plus a penalty for drifting |
+| ModernBERT-large (395M) | Fills in a blank: is this option correct, yes or no? | Nothing new; it trains the same blank and the same words |
+| Gemma 4 E2B (about 2B) | Picks a labelled option as its next word | [Oumi's recipe](https://oumi.ai/blog/how-to-build-a-decision-model-like-jev), not ours: a token after each option, started from a letter, and LoRA in every layer |
+
+The checkpoint is picked on held-out rows and on five public datasets that are never trained on. JevBench is only used for scoring.
+
+```bash
+modal run --detach modal_aligned.py --kind embedding    # about 100 minutes of training
+modal run --detach modal_aligned.py --kind encoder      # about 90
+modal run --detach modal_aligned.py --kind decoder      # about 140
+```
+
 ## Before and after: an encoder and a decoder that already predict words
 
 `gemma_decide/words.py` runs one experiment on two networks: ModernBERT-large (395M, fills in a blank) and Gemma 4 E2B (predicts the

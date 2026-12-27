@@ -85,6 +85,24 @@ def main(argv=None):
     p.add_argument("--calib-per-task", type=int, default=60)
     p.add_argument("--device")
 
+    p = sub.add_parser("aligned", help="train a model starting from the way its stock version answers")
+    p.add_argument("--kind", choices=["embedding", "encoder", "decoder"], required=True)
+    p.add_argument("--base")
+    p.add_argument("--data", default="data")
+    p.add_argument("--out", default="runs/aligned")
+    p.add_argument("--minutes", type=float, default=90)
+    p.add_argument("--steps", type=int, default=100_000, help="upper limit on steps")
+    p.add_argument("--lr", type=float, default=2e-5)
+    p.add_argument("--rank", type=int, default=16, help="LoRA rank (decoder)")
+    p.add_argument("--batch-tokens", type=int, default=2048)
+    p.add_argument("--accum", type=int, default=4)
+    p.add_argument("--max-state", type=int, default=768)
+    p.add_argument("--checks", type=int, default=8, help="how often the checkpoint is compared with the best one")
+    p.add_argument("--val-per-task", type=int, default=30)
+    p.add_argument("--per-task", type=int, default=300)
+    p.add_argument("--calib-per-task", type=int, default=60)
+    p.add_argument("--device")
+
     p = sub.add_parser("average", help="average a trained checkpoint with the stock model")
     p.add_argument("checkpoint")
     p.add_argument("--base", default="google/embeddinggemma-2")
@@ -145,6 +163,10 @@ def main(argv=None):
         from .words import words
 
         words(a)
+    elif a.cmd == "aligned":
+        from .aligned import aligned
+
+        aligned(a)
     elif a.cmd == "average":
         from .average import average
 
