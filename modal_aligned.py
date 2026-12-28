@@ -1,8 +1,8 @@
 """Train each model starting from the way its stock version already answers.
 
     modal run --detach modal_aligned.py --kind embedding    # EmbeddingGemma 2: similarity plus new tokens
-    modal run --detach modal_aligned.py --kind encoder      # ModernBERT-large: a yes/no blank per option
-    modal run --detach modal_aligned.py --kind decoder      # Gemma 4 E2B: Oumi's recipe
+    modal run --detach modal_aligned.py --kind encoder      # ModernBERT-large: a blank after every option
+    modal run --detach modal_aligned.py --kind decoder      # Gemma 4 E2B: picks a letter, plus LoRA
 
 Each scores the stock model, trains for a fixed time, keeps the checkpoint that does best on held-out
 rows and on five datasets never trained on, scores that, and pushes it to a private Hugging Face repo.
@@ -23,9 +23,11 @@ image = (
     .add_local_dir(Path(__file__).parent / "gemma_decide", "/root/gemma_decide", ignore=["__pycache__"])
 )
 SETUP = {
-    "embedding": dict(minutes=100, lr=2e-5, repo="decide-embeddinggemma2-270m", base="google/embeddinggemma-2"),
-    "encoder": dict(minutes=90, lr=2e-5, repo="decide-modernbert-395m", base="answerdotai/ModernBERT-large"),
-    "decoder": dict(minutes=140, lr=1e-4, repo="decide-gemma4-e2b", base="google/gemma-4-E2B-it"),
+    "embedding": dict(minutes=100, lr=2e-5, repo="decide-embeddinggemma2-270m", base="google/embeddinggemma-2", out="embedding-2"),
+    "encoder": dict(minutes=90, lr=2e-5, repo="decide-modernbert-395m-onepass", base="answerdotai/ModernBERT-large", out="encoder-onepass"),
+    "decoder": dict(minutes=140, lr=1e-4, repo="decide-gemma4-e2b-letters", base="google/gemma-4-E2B-it", out="decoder-letters"),
+    # Oumi's recipe, kept for comparison: it changes the prompt, and started below the stock model
+    "oumi": dict(minutes=140, lr=1e-4, repo="decide-gemma4-e2b", base="google/gemma-4-E2B-it", out="decoder"),
 }
 
 
@@ -37,7 +39,7 @@ def aligned(kind: str, minutes: int = 0, run_name: str = "", private: bool = Tru
     s = SETUP[kind]
     api, tail = HfApi(), f"-{run_name}" if run_name else ""
     repo = api.create_repo(s["repo"] + tail, private=private, exist_ok=True).repo_id
-    out = Path("/vol/aligned") / (kind + tail)
+    out = Path("/vol/aligned") / (s.get("out", kind) + tail)
     subprocess.run([sys.executable, "-m", "gemma_decide.cli", "aligned", "--kind", kind, "--data", "/vol/data-v2", "--out", str(out),
                     "--minutes", str(minutes or s["minutes"]), "--lr", str(s["lr"])], check=True)
     final = out / "final"

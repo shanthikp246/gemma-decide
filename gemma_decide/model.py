@@ -150,15 +150,16 @@ class DecisionModel(nn.Module):
             self.log_scale[t] -= s.clamp_min(1e-6).log().float()
 
     # ---- forward --------------------------------------------------------------------------------
-    def forward(self, batch: dict, qtypes: torch.Tensor) -> torch.Tensor:
-        """Returns (n_questions, max_options) logits; slots that do not exist hold a large negative."""
-        ids = batch["input_ids"]
+    def embed(self, ids):
         special = ids >= self.vocab_size
         emb = self.backbone.embed_tokens
         x = emb(ids.masked_fill(special, 0))
         own = self.slot_in[(ids - self.vocab_size).clamp_min(0)] * emb.scalar_embed_scale
-        x = torch.where(special[..., None], own.to(x.dtype), x)
+        return torch.where(special[..., None], own.to(x.dtype), x)
 
+    def forward(self, batch: dict, qtypes: torch.Tensor) -> torch.Tensor:
+        """Returns (n_questions, max_options) logits; slots that do not exist hold a large negative."""
+        x = self.embed(batch["input_ids"])
         masks = tree_masks(batch["branch_ids"], batch["position_ids"], self.config.sliding_window)
         h = self.backbone(inputs_embeds=x, position_ids=batch["position_ids"], attention_mask=masks).last_hidden_state
         rows = batch["rows"]

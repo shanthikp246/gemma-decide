@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gemma-decide"
 version = "0.1.0"
-description = "A Jev-style decision model on EmbeddingGemma 2"
+description = "Small decision models, trained from the way each stock model already answers"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.10"
 dependencies = [
   "torch>=2.6",

@@ -86,7 +86,7 @@ def main(argv=None):
     p.add_argument("--device")
 
     p = sub.add_parser("aligned", help="train a model starting from the way its stock version answers")
-    p.add_argument("--kind", choices=["embedding", "encoder", "decoder"], required=True)
+    p.add_argument("--kind", choices=["embedding", "encoder", "decoder", "oumi", "cloze"], required=True)
     p.add_argument("--base")
     p.add_argument("--data", default="data")
     p.add_argument("--out", default="runs/aligned")

@@ -1,15 +1,25 @@
 """Training that starts from the way each stock model already answers, and adds to it.
 
   embedding  EmbeddingGemma 2. Stock compares the meaning of the state with each option.
-             logit = similarity / temperature + gate * (score at the option's new token)
-             The gate starts at 0, so step 0 *is* the stock model. A penalty keeps its embeddings
-             close to the stock model's.
-  encoder    ModernBERT-large. Stock fills in a blank. Every option gets the sentence "Is the
-             proposed answer correct, yes or no? Answer: [MASK]"; its logit is yes minus no.
-             Nothing is added: training goes through the same words and the same head.
-  decoder    Gemma 4 E2B, with Oumi's recipe. A reserved token follows each option; its input and
-             output rows start as copies of a letter's, so the model can lean on what it knows
-             about answer labels. LoRA over all layers.
+             logit = similarity / temperature + score at the option's new token
+             The new score is a product with a matrix that starts at zero, so step 0 *is* the stock
+             model and the score learns from the first step. (A gate at zero in front of a random
+             score did not work: neither could learn before the other.) A penalty keeps the
+             embeddings close to the stock model's.
+  encoder    ModernBERT-large. Stock fills in blanks. Every option is followed by its own blank,
+             "Right answer, yes or no? [MASK]", and its logit is yes minus no there. All options of
+             all questions share one sequence. Nothing is added: same words, same head.
+  cloze      The same model asked about one option at a time. It needs a pass per option, so it is
+             kept only as a stronger way to score the stock model.
+  decoder    Gemma 4 E2B. Stock lists the options as A, B, C and picks a letter as its next word.
+             That stays as it is, and a LoRA adapter over all layers starts at zero, so step 0 is
+             the stock model. Where stock was already right, a penalty keeps its answer.
+  oumi       Gemma 4 E2B with Oumi's recipe, kept for comparison. A reserved token follows each
+             option; its rows start as copies of a letter's. This changes the prompt, and before
+             any training it scored below stock (0.563 against 0.654 on JevBench).
+
+Serving: `model(state, questions)` answers every question in one forward pass. The state is read once
+and each question is a branch that sees the state and itself (Oumi's tree batching).
 
 The checkpoint is chosen by the average of two losses: rows held out of the training tasks, and
 five datasets that are never trained on (devsets.py). Step 0 takes part, so a run that never helps
@@ -33,7 +43,7 @@ from safetensors.torch import load_file, save_file
 
 from . import devsets
 from .data import load
-from .model import BASE, NEG, DecisionModel, collate, decision_loss, pick_device
+from .model import BASE, NEG, DecisionModel, collate, decision_loss, pick_device, tree_masks
 from .prompt import LEVEL0, MAX_LEVELS, N_SLOTS, NO, OPT0, TYPES, YES, Encoder, Question, shuffled, state_text
 from .stock import by_task, fit, texts_for
 from .words import LORA, MAX_TOKENS, WordModel, measure, report, sample, write
@@ -45,6 +55,17 @@ class Item:
     def __init__(self, q: Question, size, **parts):
         self.q, self.size = q, size
         self.__dict__.update(parts)
+
+
+def fewer_options(q: Question, rng, limit: int) -> Question:
+    """Every option that carries probability, plus a random few of the others, in their old order."""
+    if q.type != "choice" or len(q.options) <= limit:
+        return q
+    keep = [i for i, p in enumerate(q.target) if p > 0][:limit]
+    rest = [i for i in range(len(q.options)) if i not in keep]
+    idx = sorted(keep + rng.sample(rest, limit - len(keep)))
+    t = [q.target[i] for i in idx]
+    return Question("choice", q.instructions, [q.options[i] for i in idx], [x / sum(t) for x in t])
 
 
 class Scorer:
@@ -87,15 +108,27 @@ class Scorer:
         ok = set(fits)  # a question that does not fit counts as wrong, as in the benchmark
         return [{"task": t, "type": it.q.type, "z": z[i], "y": np.array(it.q.target) if i in ok else np.zeros(len(z[i]))} for i, (t, it) in enumerate(todo)]
 
+    def together(self, state, qs) -> list[torch.Tensor]:
+        """Logits of every question from one forward pass."""
+        return [self.logits([self.item(state, q)])[0] for q in qs]
+
     @torch.no_grad()
     def __call__(self, state, questions: dict[str, dict]) -> dict:
         self.train_mode(False)
+        qs = {k: Question.from_request(r) for k, r in questions.items()}
         out = {}
-        for k, r in questions.items():
-            q = Question.from_request(r)
-            p = (self.logits([self.item(state, q)])[0] / self.temps[q.type]).softmax(-1).tolist()
+        for (k, q), z in zip(qs.items(), self.together(state, list(qs.values()))):
+            p = (z[: len(q.options)].float() / self.temps[q.type]).softmax(-1).tolist()
             out[k] = dict(zip((n for n, _ in q.options), p))
         return out
+
+
+def causal_tree_masks(branch, pos, window):
+    """As tree_masks, for a left-to-right network: a token sees earlier tokens of the state and of
+    its own branch. Shapes (1, 1, L, L); True means "may attend"."""
+    q, k, d = branch[:, :, None], branch[:, None, :], pos[:, :, None] - pos[:, None, :]
+    full = ((k == 0) | (k == q)) & (d >= 0)
+    return {"full_attention": full[:, None], "sliding_attention": (full & (d < window))[:, None]}
 
 
 def stack(rows, fill=NEG):
@@ -105,7 +138,7 @@ def stack(rows, fill=NEG):
 
 # ---- EmbeddingGemma 2 ---------------------------------------------------------------------------------------
 class Hybrid(Scorer):
-    kind, spread = "embedding", 0.5
+    kind, spread, checkpointing = "embedding", 0.5, True
 
     def __init__(self, base=BASE, device=None, drift=2.0, weights=None):
         from transformers import AutoConfig, AutoModel, AutoTokenizer
@@ -119,13 +152,15 @@ class Hybrid(Scorer):
         dec = DecisionModel(lm, "tag")
         dec.init_slots(self.tok)
         self.net = nn.ModuleDict({"dec": dec, "proj": proj})
-        self.net.register_parameter("gate", nn.Parameter(torch.zeros(len(TYPES))))
         self.net.register_parameter("log_temp", nn.Parameter(torch.full((len(TYPES),), math.log(0.05))))
+        # Always 1 now. The first published model was trained with this as a gate that stayed near 0
+        self.net.register_buffer("gate", torch.ones(len(TYPES)))
         self.enc = Encoder(self.tok, dec.vocab_size, MAX_TOKENS)
         self.temps = {t: 1.0 for t in TYPES}
         self.stock = None
         if weights:
             self.net.load_state_dict(load_file(weights))
+        self.new_score, self._share = bool(weights), 0.0  # an untrained model has no second score
         self.net.to(self.device).eval()
         self.amp = torch.autocast(self.device.type, torch.bfloat16, enabled=False)
 
@@ -140,15 +175,19 @@ class Hybrid(Scorer):
             for idx in self.batches(items, 8192)[:1]:
                 b, ty = self._tag_batch([items[i] for i in idx])
                 self.net["dec"].init_scale(b, ty)
+            self.net["dec"].tag_q.weight.zero_()
+        self.new_score = True
         self.net["dec"].backbone.embed_tokens.weight.requires_grad_(False)
         self.stock = copy.deepcopy(nn.ModuleDict({"b": self.net["dec"].backbone, "p": self.net["proj"]})).eval().requires_grad_(False)
+        if self.checkpointing:  # two passes per step: recompute activations instead of keeping them
+            self.net["dec"].backbone.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
         self.amp = torch.autocast(self.device.type, torch.bfloat16, enabled=self.device.type == "cuda")
 
     def params(self, args):
         body = [p for m in (self.net["dec"].backbone, self.net["proj"]) for p in m.parameters() if p.requires_grad]
         dec = self.net["dec"]
         return [{"params": body, "lr": args.lr}, {"params": [dec.slot_in, dec.tag_q.weight, dec.tag_k.weight, dec.log_scale], "lr": 1e-3, "weight_decay": 0.0},
-                {"params": [self.net.gate, self.net.log_temp], "lr": 5e-3, "weight_decay": 0.0}]
+                {"params": [self.net.log_temp], "lr": 5e-3, "weight_decay": 0.0}]
 
     def train_mode(self, on):
         self.net.train(on)
@@ -159,7 +198,9 @@ class Hybrid(Scorer):
     def item(self, state, q, rng=None, max_state=None):
         order = None
         if rng:
-            q, order = shuffled(q, rng, self.spread)
+            # Each option is also embedded on its own, so long lists are costly. Most get 8 options
+            # and some keep up to 128; random tags make sure all 255 still get trained
+            q, order = shuffled(fewer_options(q, rng, 128 if rng.random() < 0.1 else 8), rng, self.spread)
         s = state_text(state)
         if max_state and len(s) > max_state:
             t = self.enc._ids(s)
@@ -169,19 +210,47 @@ class Hybrid(Scorer):
         n = len(self.enc.state(s)) + len(ids)
         packed = self.enc.pack(self.enc.state(s), [q], [order] if order else None) if n <= MAX_TOKENS else None
         text, opts = texts_for(s, q, "state")
-        return Item(q, (n, 1), packed=packed, text=text, opts=opts)
+        return Item(q, (n, 1), packed=packed, text=text, opts=opts, lengths={t: len(self.enc._ids(t)) + 2 for t in (text, *opts)} if rng else None)
+
+    def cost(self, items):
+        """Tokens in one forward pass: the padded sequences plus every text that gets embedded."""
+        n = sorted({t: k for it in items for t, k in it.lengths.items()}.values())
+        cuts = self._cuts(n, 8192)
+        padded = sum(n[j - 1] * (j - i) for i, j in zip([0, *cuts], cuts))
+        return max(it.size[0] for it in items) * len(items) + padded
+
+    def batches(self, items, budget):
+        if not self.training:
+            return super().batches(items, budget)
+        out, cur = [], []  # with gradients, the embedded texts take memory too
+        for i in sorted(range(len(items)), key=lambda i: items[i].size):
+            if cur and self.cost([items[k] for k in (*cur, i)]) > 2 * budget:
+                out.append(cur)
+                cur = []
+            cur.append(i)
+        return out + ([cur] if cur else [])
 
     def _tag_batch(self, items):
         b = collate([it.packed for it in items], self.tok.pad_token_id, self.device)
         return b, torch.tensor([TYPES.index(it.q.type) for it in items], device=self.device)
 
+    @staticmethod
+    def _cuts(lengths, budget):
+        """Where to split a sorted list of lengths into padded groups. A short label must not be
+        padded to the length of a long state, so a group's longest is at most 1.5 times its shortest."""
+        i, cuts = 0, []
+        for j in range(1, len(lengths) + 1):
+            if j == len(lengths) or lengths[j] * (j - i + 1) > budget or lengths[j] > 1.5 * lengths[i] + 8:
+                cuts.append(j)
+                i = j
+        return cuts
+
     def _embed(self, ids, backbone, proj, budget=8192):
         """Mean over tokens, projected, unit length: the model card's sentence embedding."""
-        out, order, i = [None] * len(ids), sorted(range(len(ids)), key=lambda k: len(ids[k])), 0
-        while i < len(order):
-            j = i + 1
-            while j < len(order) and len(ids[order[j]]) * (j - i + 1) <= budget:
-                j += 1
+        out = [None] * len(ids)
+        order = sorted(range(len(ids)), key=lambda k: len(ids[k]))
+        i = 0
+        for j in self._cuts([len(ids[k]) for k in order], budget):
             L = len(ids[order[j - 1]])
             x = torch.tensor([ids[k] + [self.tok.pad_token_id] * (L - len(ids[k])) for k in order[i:j]], device=self.device)
             m = torch.tensor([[1] * len(ids[k]) + [0] * (L - len(ids[k])) for k in order[i:j]], device=self.device)
@@ -207,14 +276,48 @@ class Hybrid(Scorer):
             tag = self.net["dec"](b, ty)
         sim = stack([v[[at[o] for o in it.opts]] @ v[at[it.text]] for it in items], 0.0)
         ok = b["slots"] >= 0
-        z = sim / self.net.log_temp[ty].exp()[:, None] + self.net.gate[ty][:, None] * tag.float().masked_fill(~ok, 0.0)
+        tag = tag.float().masked_fill(~ok, 0.0) * self.net.gate[ty][:, None] * self.new_score
+        z = sim / self.net.log_temp[ty].exp()[:, None] + tag
+        if self.training:  # how much the new score separates the options, next to the similarity
+            spread = lambda x: float(torch.stack([row[k].std(unbiased=False) for row, k in zip(x.detach(), ok)]).mean())
+            self._share = 0.95 * self._share + 0.05 * spread(tag) / max(spread(sim / self.net.log_temp[ty].exp()[:, None]), 1e-6)
         return z.masked_fill(~ok, NEG)
+
+    def together(self, state, qs):
+        """One sequence holds the state on its own, every distinct option on its own, and the state
+        with all questions behind it. Each part only sees itself, at its own positions."""
+        items = [self.item(state, q) for q in qs]
+        texts = list(dict.fromkeys(t for it in items for t in (it.text, *it.opts)))
+        parts = [i[:MAX_TOKENS] for i in self.tok(texts)["input_ids"]]
+        tree = self.enc.pack(self.enc.state(state_text(state)), qs)
+        ids, pos, part, branch = [], [], [], []
+        for n, x in enumerate(parts):
+            ids, pos, part, branch = ids + x, pos + list(range(len(x))), part + [n] * len(x), branch + [0] * len(x)
+        base = len(ids)
+        ids, pos, part, branch = ids + tree.input_ids, pos + tree.position_ids, part + [len(parts)] * len(tree.input_ids), branch + tree.branch_ids
+        ids, pos, part, branch = (torch.tensor([x], device=self.device) for x in (ids, pos, part, branch))
+        full = (part[:, :, None] == part[:, None, :]) & ((branch[:, None, :] == 0) | (branch[:, None, :] == branch[:, :, None]))
+        dec = self.net["dec"]
+        near = (pos[:, :, None] - pos[:, None, :]).abs() <= dec.config.sliding_window
+        h = dec.backbone(inputs_embeds=dec.embed(ids), position_ids=pos, attention_mask={"full_attention": full[:, None], "sliding_attention": (full & near)[:, None]}).last_hidden_state[0]
+        v, i = [], 0
+        for x in parts:
+            v.append(F.normalize(self.net["proj"](h[i : i + len(x)]).float().mean(0), dim=-1))
+            i += len(x)
+        at, out = {t: k for k, t in enumerate(texts)}, []
+        for n, (it, q) in enumerate(zip(items, qs)):
+            t = TYPES.index(q.type)
+            sim = torch.stack([v[at[o]] for o in it.opts]) @ v[at[it.text]]
+            tags = h[torch.tensor([base + k for k in tree.tags[n]], device=self.device)].float()
+            tag = dec.tag_k(tags) @ dec.tag_q(h[base + tree.readouts[n]].float()) * dec.log_scale[t].exp()
+            out.append(sim / self.net.log_temp[t].exp() + self.net.gate[t] * tag * self.new_score)
+        return out
 
     def extra_loss(self):
         return self.drift * self._drift
 
     def note(self):
-        return "gate " + " ".join(f"{t} {g:.2f}" for t, g in zip(TYPES, self.net.gate.tolist()))
+        return f"new score / similarity {self._share:.2f}"
 
     def save(self, path):
         path = Path(path)
@@ -229,7 +332,7 @@ class Hybrid(Scorer):
 
 # ---- ModernBERT ---------------------------------------------------------------------------------------------
 class Cloze(Scorer):
-    kind, max_options = "encoder", 6
+    kind, max_options = "cloze", 6
 
     def __init__(self, base=None, device=None):
         self.w = WordModel("encoder", base, device)
@@ -246,13 +349,8 @@ class Cloze(Scorer):
         self.net.train(on)
 
     def item(self, state, q, rng=None, max_state=None):
-        if rng and q.type == "choice" and len(q.options) > self.max_options:
-            # In training, every option with probability plus a random few of the others
-            keep = [i for i, p in enumerate(q.target) if p > 0][: self.max_options]
-            rest = [i for i in range(len(q.options)) if i not in keep]
-            idx = keep + rng.sample(rest, max(0, self.max_options - len(keep)))
-            t = [q.target[i] for i in idx]
-            q = Question("choice", q.instructions, [q.options[i] for i in idx], [x / sum(t) for x in t])
+        if rng:
+            q = fewer_options(q, rng, self.max_options)
         s = state_text(state)
         if max_state and len(s) > max_state:
             t = self.w._ids(s)
@@ -280,15 +378,173 @@ class Cloze(Scorer):
     def save(self, path):
         self.w.temps = self.temps
         self.w.save(path)
+        meta = {"kind": self.kind, "base": self.name, "temperature": self.temps, "one_pass": isinstance(self, Blanks)}
+        (Path(path) / "decision.json").write_text(json.dumps(meta, indent=2))
 
     @classmethod
     def restore(cls, path, meta, device):
         return cls(str(path), device)
 
 
+class Blanks(Cloze):
+    """One blank after every option, so one pass answers everything. The state does not see the
+    questions, which is what lets several of them share it without changing each other's answers."""
+
+    kind, max_options, spread = "encoder", 32, 0.0
+
+    def branch(self, q, order=None):
+        """Token ids of one question, and where the blank of each option is (in option order)."""
+        ids, at = self.w._ids(f"Question: {q.instructions}\n"), [0] * len(q.options)
+        if q.type == "noul":
+            ids = ids + self.w._ids("Answer, yes or no?")
+            return ids + self.w.tail, [len(ids)]
+        for i in order or range(len(q.options)):
+            n, d = q.options[i]
+            ids = ids + self.w._ids(f"Option: {n}{': ' + d if d else ''}. Right answer, yes or no?")
+            at[i] = len(ids)
+            ids = ids + [self.tok.mask_token_id] + self.w._ids("\n")
+        return ids + [self.tok.sep_token_id], at
+
+    def state(self, state, max_state=None):
+        ids = self.w._ids(state_text(state) + "\n\n")
+        return self.w.head + (ids[:max_state] if max_state else ids)
+
+    def item(self, state, q, rng=None, max_state=None):
+        order = None
+        if rng:
+            q, order = shuffled(fewer_options(q, rng, 255 if rng.random() < 0.1 else self.max_options), rng)
+        s, (b, at) = self.state(state, max_state), self.branch(q, order)
+        return Item(q, (len(s) + len(b), 1), seq=[(s, [b])], at=[[len(s) + i for i in at]])
+
+    def _hidden(self, seqs):
+        """seqs: (state ids, [branch ids, ...]) per sequence."""
+        L = max(len(s) + sum(map(len, b)) for s, b in seqs)
+        ids, pos, br = [], [], []
+        for s, bs in seqs:
+            x, p, k = list(s), list(range(len(s))), [0] * len(s)
+            for n, b in enumerate(bs, start=1):
+                x, p, k = x + b, p + list(range(len(s), len(s) + len(b))), k + [n] * len(b)
+            fill = L - len(x)
+            ids, pos, br = ids + [x + [self.tok.pad_token_id] * fill], pos + [p + [0] * fill], br + [k + [-1] * fill]
+        ids, pos, br = (torch.tensor(x, device=self.device) for x in (ids, pos, br))
+        masks = tree_masks(br, pos, self.net.config.sliding_window)
+        return self.net.model(input_ids=ids, position_ids=pos, attention_mask=masks).last_hidden_state
+
+    def _read(self, h, at, noul):
+        with self.w.amp:
+            v = self.net.decoder(self.net.head(h[torch.tensor(at, device=self.device)])).float()
+        z = v[:, self.yes] - v[:, self.no]
+        return torch.cat([z, z.new_zeros(1)]) if noul else z
+
+    def logits(self, items):
+        with self.w.amp:
+            h = self._hidden([it.seq[0] for it in items])
+        return stack([self._read(h[i], it.at[0], it.q.type == "noul") for i, it in enumerate(items)])
+
+    def together(self, state, qs):
+        s, bs = self.state(state), [self.branch(q) for q in qs]
+        with self.w.amp:
+            h = self._hidden([(s, [b for b, _ in bs])])[0]
+        out, i = [], len(s)
+        for q, (b, at) in zip(qs, bs):
+            out.append(self._read(h, [i + k for k in at], q.type == "noul"))
+            i += len(b)
+        return out
+
+
 # ---- Gemma 4 E2B ----------------------------------------------------------------------------------------------
+class Letters(Scorer):
+    kind = "decoder"
+
+    def __init__(self, base=None, device=None, adapter=None, keep=0.5):
+        self.w = WordModel("decoder", base, device, adapter=adapter)
+        self.name, self.tok, self.device, self.keep = self.w.name, self.w.tok, self.w.device, keep
+        self.temps = {t: 1.0 for t in TYPES}
+        self.stock_temps = dict(self.temps)
+
+    @property
+    def net(self):
+        return self.w.net
+
+    def start(self, calib_rows, args):
+        from peft import LoraConfig, get_peft_model
+
+        self.stock_temps = fit(self.records(calib_rows))
+        self.w.net = get_peft_model(self.w.net, LoraConfig(r=args.rank, lora_alpha=2 * args.rank, target_modules=LORA, task_type="CAUSAL_LM"))
+
+    def params(self, args):
+        return [{"params": [p for p in self.net.parameters() if p.requires_grad], "lr": args.lr}]
+
+    training = False
+
+    def train_mode(self, on):
+        self.net.train(on)
+        self.training = on
+
+    def item(self, state, q, rng=None, max_state=None):
+        order = None
+        if rng:
+            order = list(range(len(q.options)))
+            if q.type == "score":  # scales usually arrive in order; the target follows its level
+                r = rng.random()
+                order = order[::-1] if r < 0.3 else rng.sample(order, len(order)) if r < 0.5 else order
+            else:
+                rng.shuffle(order)
+        ids, at = self.w.encode(state, q, order, max_state)
+        return Item(q, (len(ids), 1), pair=(ids, at))
+
+    def logits(self, items):
+        pairs = [it.pair for it in items]
+        z = self.w.logits(pairs)
+        if self.training:
+            with torch.no_grad(), self.net.disable_adapter():
+                z0 = self.w.logits(pairs)
+            T = torch.tensor([[self.stock_temps[it.q.type]] for it in items], device=self.device)
+            right = torch.tensor([it.q.target[int(k)] == max(it.q.target) for it, k in zip(items, z0.argmax(-1))], device=self.device)
+            p0 = (z0 / T).softmax(-1)
+            kl = (p0 * ((z0 / T).log_softmax(-1) - z.log_softmax(-1))).sum(-1)
+            self._kept = (kl * right).mean()
+        return z
+
+    def together(self, state, qs):
+        """The questions' sequences share a beginning (the state). It is read once; the rest of each
+        becomes a branch, at the positions it would have on its own."""
+        pairs = [self.w.encode(state, q) for q in qs]
+        first, n = pairs[0][0], min(len(ids) for ids, _ in pairs) - 1
+        shared = next((i for i in range(n) if any(ids[i] != first[i] for ids, _ in pairs)), n)
+        x, pos, br, ends = list(first[:shared]), list(range(shared)), [0] * shared, []
+        for k, (ids, _) in enumerate(pairs, start=1):
+            x, pos, br = x + ids[shared:], pos + list(range(shared, len(ids))), br + [k] * (len(ids) - shared)
+            ends.append(len(x) - 1)
+        x, pos, br = (torch.tensor([v], device=self.device) for v in (x, pos, br))
+        net = self.net.base_model.model if hasattr(self.net, "peft_config") else self.net  # LoRA sits inside these modules
+        with self.w.amp:
+            h = net.model(input_ids=x, position_ids=pos, use_cache=False,
+                          attention_mask=causal_tree_masks(br, pos, net.config.sliding_window)).last_hidden_state[0, ends]
+            z = net.lm_head(h).float()
+        cap = getattr(net.config, "final_logit_softcapping", None)
+        z = (cap * torch.tanh(z / cap) if cap else z)[:, self.w.labels]
+        return [z[i, torch.tensor(at, device=self.device)] for i, (_, at) in enumerate(pairs)]
+
+    def extra_loss(self):
+        return self.keep * self._kept
+
+    def note(self):
+        return ""
+
+    def save(self, path):
+        path = Path(path)
+        path.mkdir(parents=True, exist_ok=True)
+        self.net.save_pretrained(path)
+        (path / "decision.json").write_text(json.dumps({"kind": self.kind, "base": self.name, "temperature": self.temps}, indent=2))
+
+    @classmethod
+    def restore(cls, path, meta, device):
+        return cls(meta["base"], device, adapter=path)
+
+
 class Oumi(Scorer):
-    kind, spread = "decoder", 0.1
+    kind, spread = "oumi", 0.1
 
     def __init__(self, base=None, device=None, adapter=None):
         self.w = WordModel("decoder", base, device)
@@ -385,7 +641,7 @@ class Oumi(Scorer):
         return cls(meta["base"], device, adapter=path)
 
 
-KINDS = {"embedding": Hybrid, "encoder": Cloze, "decoder": Oumi}
+KINDS = {"embedding": Hybrid, "encoder": Blanks, "cloze": Cloze, "decoder": Letters, "oumi": Oumi}
 
 
 def load_model(path, device=None):
@@ -395,7 +651,10 @@ def load_model(path, device=None):
 
         path = snapshot_download(str(path))
     meta = json.loads((Path(path) / "decision.json").read_text())
-    m = KINDS[meta["kind"]].restore(path, meta, device)
+    kind = "oumi" if (Path(path) / "tags.safetensors").exists() else meta["kind"]
+    if kind == "encoder" and not meta.get("one_pass"):  # published before the one-pass version
+        kind = "cloze"
+    m = KINDS[kind].restore(path, meta, device)
     m.temps = meta["temperature"]
     return m
 
@@ -531,8 +790,12 @@ def aligned(args):
     if before.exists():
         reps = json.loads(before.read_text())
     else:
-        if args.kind == "decoder":  # stock is asked for a letter; the recipe's own format is shown next to it
+        if args.kind == "oumi":  # stock is asked for a letter; the recipe's own format is shown next to it
             reps = {"stock": measure(m.w.records, **size), "recipe before training": measure(m.records, **size)}
+        elif args.kind == "encoder":  # asked one option at a time, stock may do better: that is the bar
+            one = Cloze.__new__(Cloze)
+            one.__dict__.update(m.__dict__)
+            reps = {"stock": measure(one.records, **size), "one pass before training": measure(m.records, **size)}
         else:
             reps = {"stock": measure(m.records, **size)}
         before.write_text(json.dumps(reps))

@@ -46,7 +46,7 @@ PEERS = {
     ],
     "encoder": [
         ("Laya, ModernBERT-large 421M (same base)", 0.584, 0.958, 0.694, 0.351),
-        ("jeff, GLiFormer 400M", 0.628, 1.000, 0.750, 0.387),
+        ("jeff, GLiFormer 576M", 0.628, 1.000, 0.750, 0.387),
         ("open-jev, DeBERTa-v3-large", 0.524, 1.000, 0.431, 0.378),
         ("OpenDecision, ModernBERT-large zero-shot", 0.532, 0.875, 0.597, 0.342),
     ],
@@ -57,6 +57,9 @@ PEERS = {
         ("smalljev, MiniCPM5-2B", 0.606, 0.979, 0.681, 0.396),
     ],
 }
+
+
+PEERS["oumi"], PEERS["cloze"] = PEERS["decoder"], PEERS["encoder"]
 
 
 def label_tokens(tok, prefix: str):
